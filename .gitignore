@@ -118,6 +118,9 @@
 # cross-service authz shared test vectors (JSON fixtures live beside the docs)
 !/docs/cross-service-authz/
 !/docs/cross-service-authz/**
+!/docs/assets/
+/docs/assets/*
+!/docs/assets/funding/
 
 # devops stuff
 !/Dockerfile

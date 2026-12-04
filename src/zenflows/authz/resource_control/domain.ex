@@ -19,6 +19,8 @@
 defmodule Zenflows.Authz.ResourceControl.Domain do
 @moduledoc "Reads of resource control, and its creation with each new resource."
 
+import Ecto.Query, only: [from: 2]
+
 alias Ecto.Multi
 alias Zenflows.Authz
 alias Zenflows.Authz.{ExecutionContext, Facts, Log, ResourceControl}
@@ -81,6 +83,48 @@ def multi_on_create(m, ctx, res_key, opts) do
 				}
 				|> put_present(:event_id, Keyword.get(opts, :event_id)),
 		}
+	end)
+end
+
+@doc """
+Contained resources follow their container (#984).  A transfer-type
+event that hands a container to its receiver gives the receiver control
+of what the container holds too, in the same transaction, one log entry
+per row that changes.  Rows the receiver already controls are left as
+they are.  Called after the contained resources were re-pointed to the
+new container (`evt.to_resource_inventoried_as_id`); their rows are
+already locked FOR UPDATE by `EventFacts.load/3`.
+"""
+@spec multi_follow_container(Multi.t(), ExecutionContext.t(), term(), map()) :: Multi.t()
+def multi_follow_container(m, %ExecutionContext{principal: {:service, :migration, _}}, _key, _evt), do: m
+def multi_follow_container(m, ctx, key, evt) do
+	Multi.run(m, key, fn repo, _ ->
+		%{to_resource_inventoried_as_id: container_id, receiver_id: receiver_id, id: event_id} = evt
+		from(c in ResourceControl,
+			join: r in EconomicResource, on: r.id == c.resource_id,
+			where: r.contained_in_id == ^container_id and c.controller_id != ^receiver_id,
+			order_by: c.resource_id,
+			lock: "FOR UPDATE")
+		|> repo.all()
+		|> Enum.reduce_while({:ok, []}, fn c, {:ok, acc} ->
+			with {:ok, moved} <-
+					c
+					|> ResourceControl.changeset(%{controller_id: receiver_id, source: :transfer, epoch: c.epoch + 1})
+					|> repo.update(),
+					{:ok, _} <- Log.insert(repo, ctx, %{
+						action: "resource_control.set",
+						target_type: "economic_resource",
+						target_id: c.resource_id,
+						subject_id: receiver_id,
+						before: %{controller_id: c.controller_id, source: c.source, epoch: c.epoch},
+						after: %{controller_id: receiver_id, source: :transfer, epoch: moved.epoch,
+							event_id: event_id, container_id: container_id},
+					}) do
+				{:cont, {:ok, [moved | acc]}}
+			else
+				{:error, _} = err -> {:halt, err}
+			end
+		end)
 	end)
 end
 

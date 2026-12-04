@@ -323,7 +323,7 @@ describe "`create/2` with lower:" do
 			resource_inventoried_as_id: res.id,
 			resource_quantity: %{
 				has_unit_id: res.accounting_quantity_has_unit_id,
-				has_numerical_value: Factory.decimal(),
+				has_numerical_value: res.accounting_quantity_has_numerical_value,
 			},
 			has_end: Factory.now(),
 		}}
@@ -364,6 +364,25 @@ describe "`create/2` with lower:" do
 	test "fail when the resource is a container resource", %{params: params} do
 		assert {:error, "you can't lower a container resource"} = Domain.create(Factory.ctx(), params)
 	end
+
+	test "fail when it takes more than the resource's accounting-quantity (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		params = put_in(params.resource_quantity.has_numerical_value,
+			Decimal.add(res.accounting_quantity_has_numerical_value, 1))
+		assert {:error, "you can't lower more than the resource's accounting-quantity"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	test "fail when it takes more than the resource has on hand (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		res
+		|> Changeset.change(onhand_quantity_has_numerical_value:
+			Decimal.div(res.onhand_quantity_has_numerical_value, 2))
+		|> Repo.update!()
+		params = put_in(params.resource_quantity.has_numerical_value, res.onhand_quantity_has_numerical_value)
+		assert {:error, "you can't lower more than the resource's onhand-quantity"} =
+			Domain.create(Factory.ctx(), params)
+	end
 end
 
 describe "`create/2` with consume:" do
@@ -376,7 +395,7 @@ describe "`create/2` with consume:" do
 			resource_inventoried_as_id: res.id,
 			resource_quantity: %{
 				has_unit_id: res.accounting_quantity_has_unit_id,
-				has_numerical_value: Factory.decimal(),
+				has_numerical_value: res.accounting_quantity_has_numerical_value,
 			},
 			has_beginning: Factory.now(),
 			has_end: Factory.now(),
@@ -418,6 +437,25 @@ describe "`create/2` with consume:" do
 	@tag :want_container
 	test "fail when the resource is a container resource", %{params: params} do
 		assert {:error, "you can't consume a container resource"} = Domain.create(Factory.ctx(), params)
+	end
+
+	test "fail when it takes more than the resource's accounting-quantity (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		params = put_in(params.resource_quantity.has_numerical_value,
+			Decimal.add(res.accounting_quantity_has_numerical_value, 1))
+		assert {:error, "you can't consume more than the resource's accounting-quantity"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	test "fail when it takes more than the resource has on hand (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		res
+		|> Changeset.change(onhand_quantity_has_numerical_value:
+			Decimal.div(res.onhand_quantity_has_numerical_value, 2))
+		|> Repo.update!()
+		params = put_in(params.resource_quantity.has_numerical_value, res.onhand_quantity_has_numerical_value)
+		assert {:error, "you can't consume more than the resource's onhand-quantity"} =
+			Domain.create(Factory.ctx(), params)
 	end
 end
 
@@ -767,7 +805,7 @@ describe "`create/2` with transferCustody:" do
 			%{params: %{
 				action_id: "transferCustody",
 				provider_id: res.custodian_id,
-				receiver_id: Factory.insert!(:agent).id,
+				receiver_id: agent.id, # the destination is the receiver's (#87)
 				resource_inventoried_as_id: res.id,
 				to_resource_inventoried_as_id: to_res_id,
 				resource_quantity: %{
@@ -1012,6 +1050,32 @@ describe "`create/2` with transferCustody:" do
 		assert {:error, "the resources must conform to the same specification"} =
 			Domain.create(Factory.ctx(), params)
 	end
+
+	test "fail when it takes more than the resource's onhand-quantity (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		params = put_in(params.resource_quantity.has_numerical_value,
+			Decimal.add(res.onhand_quantity_has_numerical_value, 1))
+		assert {:error, "you can't transfer-custody more than the resource's onhand-quantity"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	@tag :want_to_resource
+	test "a partial transfer into the receiver's resource leaves the source's custodian alone (#87)", %{params: params} do
+		before = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		params = put_in(params.resource_quantity.has_numerical_value,
+			Decimal.div(before.onhand_quantity_has_numerical_value, 2))
+		assert {:ok, %EconomicEvent{}} = Domain.create(Factory.ctx(), params)
+		after_ = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		assert after_.primary_accountable_id == before.primary_accountable_id
+		assert after_.custodian_id == before.custodian_id
+	end
+
+	@tag :want_to_resource
+	test "fail when the receiver isn't the destination's custodian (#87)", %{params: params} do
+		params = Map.put(params, :receiver_id, Factory.insert!(:agent).id)
+		assert {:error, "the receiver must have custody over to-resource-inventoried-as"} =
+			Domain.create(Factory.ctx(), params)
+	end
 end
 
 describe "`create/2` with transferAllRights:" do
@@ -1035,7 +1099,7 @@ describe "`create/2` with transferAllRights:" do
 			%{params: %{
 				action_id: "transferAllRights",
 				provider_id: res.primary_accountable_id,
-				receiver_id: Factory.insert!(:agent).id,
+				receiver_id: agent.id, # the destination is the receiver's (#87)
 				resource_inventoried_as_id: res.id,
 				to_resource_inventoried_as_id: to_res_id,
 				resource_quantity: %{
@@ -1278,6 +1342,32 @@ describe "`create/2` with transferAllRights:" do
 		assert {:error, "the resources must conform to the same specification"} =
 			Domain.create(Factory.ctx(), params)
 	end
+
+	test "fail when it takes more than the resource's accounting-quantity (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		params = put_in(params.resource_quantity.has_numerical_value,
+			Decimal.add(res.accounting_quantity_has_numerical_value, 1))
+		assert {:error, "you can't transfer-all-rights more than the resource's accounting-quantity"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	@tag :want_to_resource
+	test "a partial transfer into the receiver's resource leaves the source's accountable alone (#87)", %{params: params} do
+		before = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		params = put_in(params.resource_quantity.has_numerical_value,
+			Decimal.div(before.accounting_quantity_has_numerical_value, 2))
+		assert {:ok, %EconomicEvent{}} = Domain.create(Factory.ctx(), params)
+		after_ = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		assert after_.primary_accountable_id == before.primary_accountable_id
+		assert after_.custodian_id == before.custodian_id
+	end
+
+	@tag :want_to_resource
+	test "fail when the receiver isn't accountable for the destination (#87)", %{params: params} do
+		params = Map.put(params, :receiver_id, Factory.insert!(:agent).id)
+		assert {:error, "the receiver must have accountability over to-resource-inventoried-as"} =
+			Domain.create(Factory.ctx(), params)
+	end
 end
 
 describe "`create/2` with transfer:" do
@@ -1301,7 +1391,7 @@ describe "`create/2` with transfer:" do
 			%{params: %{
 				action_id: "transfer",
 				provider_id: res.primary_accountable_id,
-				receiver_id: Factory.insert!(:agent).id,
+				receiver_id: agent.id, # the destination is the receiver's (#87)
 				resource_inventoried_as_id: res.id,
 				to_resource_inventoried_as_id: to_res_id,
 				resource_quantity: %{
@@ -1580,6 +1670,50 @@ describe "`create/2` with transfer:" do
 		|> Repo.update!()
 
 		assert {:error, "the resources must conform to the same specification"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	test "fail when it takes more than the resource's accounting-quantity (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		params = put_in(params.resource_quantity.has_numerical_value,
+			Decimal.add(res.accounting_quantity_has_numerical_value, 1))
+		assert {:error, "you can't transfer more than the resource's accounting-quantity"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	test "fail when it takes more than the resource has on hand (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		res
+		|> Changeset.change(onhand_quantity_has_numerical_value:
+			Decimal.div(res.onhand_quantity_has_numerical_value, 2))
+		|> Repo.update!()
+		params = put_in(params.resource_quantity.has_numerical_value, res.onhand_quantity_has_numerical_value)
+		assert {:error, "you can't transfer more than the resource's onhand-quantity"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	@tag :want_to_resource
+	test "a partial transfer into the receiver's resource leaves the source with its owner (#87)", %{params: params} do
+		before = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		to_before = EconomicResource.Domain.one!(params.to_resource_inventoried_as_id)
+		half = Decimal.div(before.accounting_quantity_has_numerical_value, 2)
+		params = put_in(params.resource_quantity.has_numerical_value, half)
+		assert {:ok, %EconomicEvent{}} = Domain.create(Factory.ctx(), params)
+		after_ = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		to_after = EconomicResource.Domain.one!(params.to_resource_inventoried_as_id)
+		assert after_.primary_accountable_id == before.primary_accountable_id
+		assert after_.custodian_id == before.custodian_id
+		assert Decimal.eq?(after_.onhand_quantity_has_numerical_value,
+			Decimal.sub(before.onhand_quantity_has_numerical_value, half))
+		assert to_after.primary_accountable_id == params.receiver_id
+		assert Decimal.eq?(to_after.onhand_quantity_has_numerical_value,
+			Decimal.add(to_before.onhand_quantity_has_numerical_value, half))
+	end
+
+	@tag :want_to_resource
+	test "fail when the destination isn't the receiver's (#87)", %{params: params} do
+		params = Map.put(params, :receiver_id, Factory.insert!(:agent).id)
+		assert {:error, "the receiver must have accountability over to-resource-inventoried-as"} =
 			Domain.create(Factory.ctx(), params)
 	end
 end
@@ -1899,6 +2033,25 @@ describe "`create/2` with move:" do
 		|> Repo.update!()
 
 		assert {:error, "the resources must conform to the same specification"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	test "fail when it takes more than the resource's accounting-quantity (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		params = put_in(params.resource_quantity.has_numerical_value,
+			Decimal.add(res.accounting_quantity_has_numerical_value, 1))
+		assert {:error, "you can't move more than the resource's accounting-quantity"} =
+			Domain.create(Factory.ctx(), params)
+	end
+
+	test "fail when it takes more than the resource has on hand (#86)", %{params: params} do
+		res = EconomicResource.Domain.one!(params.resource_inventoried_as_id)
+		res
+		|> Changeset.change(onhand_quantity_has_numerical_value:
+			Decimal.div(res.onhand_quantity_has_numerical_value, 2))
+		|> Repo.update!()
+		params = put_in(params.resource_quantity.has_numerical_value, res.onhand_quantity_has_numerical_value)
+		assert {:error, "you can't move more than the resource's onhand-quantity"} =
 			Domain.create(Factory.ctx(), params)
 	end
 end

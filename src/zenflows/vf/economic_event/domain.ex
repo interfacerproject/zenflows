@@ -25,7 +25,7 @@ require Logger
 
 alias Ecto.{Changeset, Multi}
 alias Zenflows.Authz
-alias Zenflows.Authz.{EventFacts, EventPolicy, ExecutionContext, Log}
+alias Zenflows.Authz.{EventFacts, EventPolicy, ExecutionContext, Log, ResourceControl}
 alias Zenflows.DB.{Page, Repo, Schema}
 alias Zenflows.VF.{
 	Action,
@@ -304,6 +304,7 @@ defp handle_insert(_ctx, key, %{action_id: action_id} = evt, _)
 		fields = ~w[
 			primary_accountable_id custodian_id
 			accounting_quantity_has_unit_id
+			accounting_quantity_has_numerical_value onhand_quantity_has_numerical_value
 			previous_event_id
 		]a
 		res = from(
@@ -327,6 +328,10 @@ defp handle_insert(_ctx, key, %{action_id: action_id} = evt, _)
 				{:error, "you can't #{action_id} a contained resource"}
 			res.container? ->
 				{:error, "you can't #{action_id} a container resource"}
+			exceeds?(evt, res, :accounting_quantity_has_numerical_value) ->
+				{:error, "you can't #{action_id} more than the resource's accounting-quantity"}
+			exceeds?(evt, res, :onhand_quantity_has_numerical_value) ->
+				{:error, "you can't #{action_id} more than the resource's onhand-quantity"}
 			true ->
 				# some fields of the resource is required for the following multis
 				{:ok, res}
@@ -739,6 +744,10 @@ defp handle_insert(ctx, key, %{action_id: "transferCustody"} = evt, res_params) 
 				{:error, "the transfer-custody events need to fully transfer the resource"}
 			res.container? && to_res ->
 				{:error, "you can't transfer-custody a container resource into another resource"}
+			exceeds?(evt, res, :onhand_quantity_has_numerical_value) ->
+				{:error, "you can't transfer-custody more than the resource's onhand-quantity"}
+			to_res && to_res.custodian_id != evt.receiver_id ->
+				{:error, "the receiver must have custody over to-resource-inventoried-as"}
 			to_res && to_res.contained? ->
 				{:error, "you can't transfer-custody into a contained resource"}
 			to_res && to_res.container? ->
@@ -759,7 +768,7 @@ defp handle_insert(ctx, key, %{action_id: "transferCustody"} = evt, res_params) 
 			|> Multi.update(key, Changeset.change(evt, previous_event_id: res.previous_event_id))
 			|> Multi.update_all("#{key}.set_and_dec",
 				where(EconomicResource, id: ^evt.resource_inventoried_as_id),
-				set: [previous_event_id: evt.id, custodian_id: evt.receiver_id],
+				set: source_set(evt, [:custodian_id]),
 				inc: [
 					onhand_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
 				])
@@ -807,6 +816,7 @@ defp handle_insert(ctx, key, %{action_id: "transferCustody"} = evt, res_params) 
 							contained_in_id: evt.to_resource_inventoried_as_id,
 							custodian_id: evt.receiver_id,
 						])
+					|> ResourceControl.Domain.multi_follow_container(ctx, "#{key}.contained.control", evt)
 				else
 					Multi.new()
 				end
@@ -864,6 +874,10 @@ defp handle_insert(ctx, key, %{action_id: "transferAllRights"} = evt, res_params
 				{:error, "the transfer-all-rights events need to fully transfer the resource"}
 			res.container? && to_res ->
 				{:error, "you can't transfer-all-rights a container resource into another resource"}
+			exceeds?(evt, res, :accounting_quantity_has_numerical_value) ->
+				{:error, "you can't transfer-all-rights more than the resource's accounting-quantity"}
+			to_res && to_res.primary_accountable_id != evt.receiver_id ->
+				{:error, "the receiver must have accountability over to-resource-inventoried-as"}
 			to_res && to_res.contained? ->
 				{:error, "you can't transfer-all-rights into a contained resource"}
 			to_res && to_res.container? ->
@@ -884,7 +898,7 @@ defp handle_insert(ctx, key, %{action_id: "transferAllRights"} = evt, res_params
 			|> Multi.update(key, Changeset.change(evt, previous_event_id: res.previous_event_id))
 			|> Multi.update_all(:set_and_dec,
 				where(EconomicResource, id: ^evt.resource_inventoried_as_id),
-				set: [previous_event_id: evt.id, primary_accountable_id: evt.receiver_id],
+				set: source_set(evt, [:primary_accountable_id]),
 				inc: [
 					accounting_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
 				])
@@ -930,6 +944,7 @@ defp handle_insert(ctx, key, %{action_id: "transferAllRights"} = evt, res_params
 						contained_in_id: evt.to_resource_inventoried_as_id,
 						primary_accountable_id: evt.receiver_id,
 					])
+					|> ResourceControl.Domain.multi_follow_container(ctx, "#{key}.contained.control", evt)
 				else
 					Multi.new()
 				end
@@ -994,6 +1009,14 @@ defp handle_insert(ctx, key, %{action_id: "transfer"} = evt, res_params) do
 				{:error, "the transfer events need to fully transfer the resource"}
 			res.container? && to_res ->
 				{:error, "you can't transfer a container resource into another resource"}
+			exceeds?(evt, res, :accounting_quantity_has_numerical_value) ->
+				{:error, "you can't transfer more than the resource's accounting-quantity"}
+			exceeds?(evt, res, :onhand_quantity_has_numerical_value) ->
+				{:error, "you can't transfer more than the resource's onhand-quantity"}
+			to_res && to_res.primary_accountable_id != evt.receiver_id ->
+				{:error, "the receiver must have accountability over to-resource-inventoried-as"}
+			to_res && to_res.custodian_id != evt.receiver_id ->
+				{:error, "the receiver must have custody over to-resource-inventoried-as"}
 			to_res && to_res.contained? ->
 				{:error, "you can't transfer into a contained resource"}
 			to_res && to_res.container? ->
@@ -1014,11 +1037,7 @@ defp handle_insert(ctx, key, %{action_id: "transfer"} = evt, res_params) do
 			|> Multi.update(key, Changeset.change(evt, previous_event_id: res.previous_event_id))
 			|> Multi.update_all("#{key}.set_and_dec",
 				where(EconomicResource, id: ^evt.resource_inventoried_as_id),
-				set: [
-					previous_event_id: evt.id,
-					primary_accountable_id: evt.receiver_id,
-					custodian_id: evt.receiver_id,
-				],
+				set: source_set(evt, [:primary_accountable_id, :custodian_id]),
 				inc: [
 					accounting_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
 					onhand_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
@@ -1069,6 +1088,7 @@ defp handle_insert(ctx, key, %{action_id: "transfer"} = evt, res_params) do
 						primary_accountable_id: evt.receiver_id,
 						custodian_id: evt.receiver_id,
 					])
+					|> ResourceControl.Domain.multi_follow_container(ctx, "#{key}.contained.control", evt)
 				else
 					Multi.new()
 				end
@@ -1133,6 +1153,10 @@ defp handle_insert(ctx, key, %{action_id: "move"} = evt, res_params) do
 				{:error, "the move events need to fully move the resource"}
 			res.container? && to_res ->
 				{:error, "you can't move a container resource into another resource"}
+			exceeds?(evt, res, :accounting_quantity_has_numerical_value) ->
+				{:error, "you can't move more than the resource's accounting-quantity"}
+			exceeds?(evt, res, :onhand_quantity_has_numerical_value) ->
+				{:error, "you can't move more than the resource's onhand-quantity"}
 			to_res && evt.provider_id != to_res.primary_accountable_id ->
 				{:error, "you don't have accountability over to-resource-inventoried-as"}
 			to_res && evt.provider_id != to_res.custodian_id ->
@@ -1208,6 +1232,7 @@ defp handle_insert(ctx, key, %{action_id: "move"} = evt, res_params) do
 						primary_accountable_id: evt.receiver_id,
 						custodian_id: evt.receiver_id,
 					])
+					|> ResourceControl.Domain.multi_follow_container(ctx, "#{key}.contained.control", evt)
 				else
 					Multi.new()
 				end
@@ -1215,6 +1240,22 @@ defp handle_insert(ctx, key, %{action_id: "move"} = evt, res_params) do
 		end
 	end)
 end
+
+# What a transfer-type event into `to_resource_inventoried_as` sets on its
+# source.  A destination other than the source only receives the units:
+# the source keeps its accountable and custodian (#87).  A destination
+# equal to the source changes hands in place: the whole resource goes to
+# the receiver and its quantities don't change.
+@spec source_set(EconomicEvent.t(), [atom()]) :: Keyword.t()
+defp source_set(%{resource_inventoried_as_id: id, to_resource_inventoried_as_id: id} = evt, fields),
+	do: [{:previous_event_id, evt.id} | Enum.map(fields, &{&1, evt.receiver_id})]
+defp source_set(evt, _fields), do: [previous_event_id: evt.id]
+
+# Whether the event takes more out of a resource than its `field` holds
+# (#86).  The resource's row is locked FOR UPDATE by `EventFacts.load/3`.
+@spec exceeds?(EconomicEvent.t(), map(), atom()) :: boolean()
+defp exceeds?(evt, res, field),
+	do: Decimal.gt?(evt.resource_quantity_has_numerical_value, Map.fetch!(res, field))
 
 @spec multi_update(Multi.t(), ExecutionContext.t(), term(), Schema.id(), Schema.params()) :: Multi.t()
 def multi_update(m, ctx, key \\ multi_key(), id, params) do

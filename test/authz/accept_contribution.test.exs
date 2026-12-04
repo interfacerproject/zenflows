@@ -211,7 +211,7 @@ test "a rejected proposal is a CONFLICT and stays rejected", c do
 		"intentCite" => ids.cite, "intentAccept" => ids.accept, "intentModify" => ids.modify})
 
 	assert %{errors: [err]} = run_as!(c.alice, @accept, vars: %{"id" => ids.proposal})
-	assert err.extensions == %{code: "CONFLICT"}
+	assert err.extensions == %{code: "CONFLICT", reason: "proposal_not_pending"}
 	assert err.message == "proposal is not pending"
 	assert events_in(ids.process) == []
 	assert Proposal.Domain.status(ids.proposal) == {:ok, :refused}
@@ -318,7 +318,7 @@ describe "the origin's quantity changes after the proposal (#975)" do
 		assert Decimal.eq?(ids.accept_intent.resource_quantity_has_numerical_value, 1)
 
 		assert %{errors: [err]} = run_as!(c.alice, @accept, vars: %{"id" => ids.proposal})
-		assert err.extensions == %{code: "CONFLICT"}
+		assert err.extensions == %{code: "CONFLICT", reason: "origin_not_on_hand"}
 		assert err.message == "the resource has no units on hand to take the contribution"
 		assert events_in(ids.process) == []
 		assert Proposal.Domain.status(ids.proposal) == {:ok, :pending}

@@ -48,11 +48,14 @@ defp handle(:conflict),
 defp handle({:bad_user_input, message}) when is_binary(message),
 	do: [%{message: message, extensions: %{code: "BAD_USER_INPUT"}}]
 
+# `reason` tells clients which conflict it is, so they can explain it
+# instead of a generic "this changed" message.
 defp handle(:proposal_not_pending),
-	do: [%{message: "proposal is not pending", extensions: %{code: "CONFLICT"}}]
+	do: [%{message: "proposal is not pending", extensions: %{code: "CONFLICT", reason: "proposal_not_pending"}}]
 
 defp handle(:origin_not_on_hand),
-	do: [%{message: "the resource has no units on hand to take the contribution", extensions: %{code: "CONFLICT"}}]
+	do: [%{message: "the resource has no units on hand to take the contribution",
+		extensions: %{code: "CONFLICT", reason: "origin_not_on_hand"}}]
 
 defp handle(:not_contribution_proposal),
 	do: [%{message: "not a contribution proposal", extensions: %{code: "BAD_USER_INPUT"}}]

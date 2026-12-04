@@ -249,15 +249,83 @@ end
 
 test "a failure after the first event rolls everything back", c do
 	ids = fixture!(c)
-	# The accept event must take the whole on-hand quantity; an intent asking
-	# for 2 makes it fail after the cite event was inserted.
-	Repo.update_all(from(i in Intent, where: i.id == ^ids.accept),
-		set: [resource_quantity_has_numerical_value: Decimal.new(2)])
+	# A contained resource can't be accepted: the accept event fails after
+	# the cite event was inserted.
+	box = raise!(c, c.carol)
+	Repo.update_all(from(r in EconomicResource, where: r.id == ^ids.origin),
+		set: [contained_in_id: box])
 
 	assert {:error, _} = Contribution.accept(Factory.ctx(c.alice), ids.proposal)
 	assert events_in(ids.process) == []
 	assert satisfactions(ids) == []
 	assert EconomicResource.Domain.one!(ids.origin).metadata == %{"keep" => "me", "relations" => ["earlier"]}
 	assert Proposal.Domain.status(ids.proposal) == {:ok, :pending}
+end
+
+describe "the origin's quantity changes after the proposal (#975)" do
+	defp change_units!(c, owner, origin, action, n) do
+		EconomicEvent.Domain.create!(Factory.ctx(owner), %{
+			action_id: action, provider_id: owner.id, receiver_id: owner.id,
+			resource_inventoried_as_id: origin,
+			resource_quantity: %{has_numerical_value: n, has_unit_id: c.unit.id},
+			has_point_in_time: Factory.now(),
+		})
+	end
+
+	defp propose_now!(c, origin) do
+		fork = raise!(c, c.bob, %{"relations" => [origin]})
+		{:ok, p} = Zenflows.VF.Proposal.Propose.propose(Factory.ctx(c.bob),
+			%{resource_forked_id: fork, resource_origin_id: origin})
+		%{proposal: p.proposal.id, process: p.process.id, accept_intent: p.accept_intent}
+	end
+
+	defp onhand(id), do: EconomicResource.Domain.one!(id).onhand_quantity_has_numerical_value
+
+	defp accept_event_quantity(process) do
+		Repo.one!(from e in EconomicEvent, where: e.input_of_id == ^process and e.action_id == "accept",
+			select: e.resource_quantity_has_numerical_value)
+	end
+
+	test "units added since: the whole origin is accepted and nothing is lost", c do
+		origin = raise!(c, c.alice)
+		ids = propose_now!(c, origin)
+		change_units!(c, c.alice, origin, "raise", "4")
+
+		assert %{data: %{"acceptContribution" => %{"proposal" => %{"status" => "ACCEPTED"}}}} =
+			run_as!(c.alice, @accept, vars: %{"id" => ids.proposal})
+		assert Decimal.eq?(accept_event_quantity(ids.process), 5)
+		assert Decimal.eq?(onhand(origin), 5)
+	end
+
+	test "units sold since: the remaining units are accepted", c do
+		origin = raise!(c, c.alice)
+		change_units!(c, c.alice, origin, "raise", "3")
+		ids = propose_now!(c, origin)
+		assert Decimal.eq?(ids.accept_intent.resource_quantity_has_numerical_value, 4)
+		change_units!(c, c.alice, origin, "lower", "2")
+
+		assert %{data: %{"acceptContribution" => %{"proposal" => %{"status" => "ACCEPTED"}}}} =
+			run_as!(c.alice, @accept, vars: %{"id" => ids.proposal})
+		assert Decimal.eq?(accept_event_quantity(ids.process), 2)
+		assert Decimal.eq?(onhand(origin), 2)
+	end
+
+	test "sold out: the proposal can be made, acceptance waits for units on hand", c do
+		origin = raise!(c, c.alice)
+		change_units!(c, c.alice, origin, "lower", "1")
+		ids = propose_now!(c, origin)
+		# nominal: an intent's quantity must be positive
+		assert Decimal.eq?(ids.accept_intent.resource_quantity_has_numerical_value, 1)
+
+		assert %{errors: [err]} = run_as!(c.alice, @accept, vars: %{"id" => ids.proposal})
+		assert err.extensions == %{code: "CONFLICT"}
+		assert err.message == "the resource has no units on hand to take the contribution"
+		assert events_in(ids.process) == []
+		assert Proposal.Domain.status(ids.proposal) == {:ok, :pending}
+
+		change_units!(c, c.alice, origin, "raise", "1")
+		assert %{data: %{"acceptContribution" => %{"proposal" => %{"status" => "ACCEPTED"}}}} =
+			run_as!(c.alice, @accept, vars: %{"id" => ids.proposal})
+	end
 end
 end

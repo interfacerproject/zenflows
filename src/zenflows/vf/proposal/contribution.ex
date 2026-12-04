@@ -56,6 +56,16 @@ def accept(%ExecutionContext{} = ctx, proposal_id) do
 		end
 	end)
 	|> Multi.run(:state, fn repo, %{locked: s} -> state(repo, s) end)
+	# An event's quantity must be positive: a sold-out origin takes the
+	# contribution once it has units on hand again (#975).  Checked before
+	# the events' changesets are built, which would fail validation first.
+	|> Multi.run(:on_hand, fn
+		_, %{state: :pending, resources: %{origin: origin}} ->
+			if Decimal.gt?(origin.onhand_quantity_has_numerical_value, 0),
+				do: {:ok, nil},
+				else: {:error, :origin_not_on_hand}
+		_, _ -> {:ok, nil}
+	end)
 	|> Multi.merge(fn
 		%{state: {:accepted, events}} -> Multi.put(Multi.new(), :events, events)
 		%{state: :pending, locked: s, resources: res} -> write(ctx, s, res)
@@ -147,19 +157,26 @@ defp write(ctx, s, %{origin: origin}) do
 			has_point_in_time: now,
 		}, params)
 	end
+	# Accept and modify take the whole origin as it is now (#975), not the
+	# quantity named when the proposal was made: units may have been added
+	# or sold since.  The origin row is locked FOR UPDATE.
+	origin_now = %{resource_quantity: %{
+		has_numerical_value: origin.onhand_quantity_has_numerical_value,
+		has_unit_id: origin.onhand_quantity_has_unit_id,
+	}}
 
 	Multi.new()
 	|> Multi.run(:metadata, fn _, _ -> with_relation(origin.metadata, s.fork) end)
 	|> EconomicEvent.Domain.multi_insert(ctx, :cite_event, evt.(s.cite, %{
 		action_id: "cite", input_of_id: s.process, provider_id: s.proposer, receiver_id: s.owner,
 		resource_inventoried_as_id: s.fork}), nil)
-	|> EconomicEvent.Domain.multi_insert(ctx, :accept_event, evt.(s.accept, %{
+	|> EconomicEvent.Domain.multi_insert(ctx, :accept_event, evt.(s.accept, Map.merge(origin_now, %{
 		action_id: "accept", input_of_id: s.process, provider_id: s.owner, receiver_id: s.owner,
-		resource_inventoried_as_id: s.origin}), nil)
+		resource_inventoried_as_id: s.origin})), nil)
 	|> Multi.merge(fn %{metadata: metadata} ->
-		EconomicEvent.Domain.multi_insert(Multi.new(), ctx, :modify_event, evt.(s.modify, %{
+		EconomicEvent.Domain.multi_insert(Multi.new(), ctx, :modify_event, evt.(s.modify, Map.merge(origin_now, %{
 			action_id: "modify", output_of_id: s.process, provider_id: s.owner, receiver_id: s.owner,
-			resource_inventoried_as_id: s.origin, resource_metadata: metadata}), nil)
+			resource_inventoried_as_id: s.origin, resource_metadata: metadata})), nil)
 	end)
 	|> Multi.merge(fn changes ->
 		[{s.cite, :cite_event}, {s.accept, :accept_event}, {s.modify, :modify_event}]

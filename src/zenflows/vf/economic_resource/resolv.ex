@@ -21,6 +21,7 @@ defmodule Zenflows.VF.EconomicResource.Resolv do
 
 use Absinthe.Schema.Notation
 
+alias Zenflows.Authz.ExecutionContext
 alias Zenflows.GQL.Connection
 alias Zenflows.VF.EconomicResource.Domain
 
@@ -51,14 +52,26 @@ def economic_resource_classifications(params, _) do
 	end
 end
 
-def update_economic_resource(%{resource: %{id: id} = params}, _) do
-	with {:ok, eco_res} <- Domain.update(id, params) do
+def update_economic_resource(%{resource: %{id: id} = params}, res) do
+	with {:ok, eco_res} <- Domain.update(ExecutionContext.from_resolution(res), id, params) do
 		{:ok, %{economic_resource: eco_res}}
 	end
 end
 
-def delete_economic_resource(%{id: id}, _) do
-	with {:ok, _} <- Domain.delete(id) do
+def metadata_hash(resource, _, _) do
+	{:ok, Zenflows.VF.EconomicResource.Metadata.hash(resource.metadata)}
+end
+
+def patch_economic_resource_metadata(%{resource_id: id, fields: fields} = params, res) do
+	opts = if Map.has_key?(params, :expected_metadata_hash),
+		do: [expected_metadata_hash: params.expected_metadata_hash], else: []
+	with {:ok, resource} <- Domain.patch_metadata(ExecutionContext.from_resolution(res), id, fields, opts) do
+		{:ok, %{economic_resource: resource}}
+	end
+end
+
+def delete_economic_resource(%{id: id}, res) do
+	with {:ok, _} <- Domain.delete(ExecutionContext.from_resolution(res), id) do
 		{:ok, true}
 	end
 end

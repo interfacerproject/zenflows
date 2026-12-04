@@ -24,6 +24,8 @@ import Ecto.Query
 require Logger
 
 alias Ecto.{Changeset, Multi}
+alias Zenflows.Authz
+alias Zenflows.Authz.{EventFacts, EventPolicy, ExecutionContext, Log, ResourceControl}
 alias Zenflows.DB.{Page, Repo, Schema}
 alias Zenflows.VF.{
 	Action,
@@ -114,12 +116,12 @@ def trace_dpp_before(evt, depth, visited, children) do
 	result
 end
 
-@spec create(Schema.params(), nil | Schema.params())
+@spec create(ExecutionContext.t(), Schema.params(), nil | Schema.params())
 	:: {:ok, EconomicEvent.t()} | {:error, String.t() | Changeset.t()}
-def create(evt_params, res_params \\ nil) do
+def create(%ExecutionContext{} = ctx, evt_params, res_params \\ nil) do
 	key = multi_key()
 	Multi.new()
-	|> multi_insert(evt_params, res_params)
+	|> multi_insert(ctx, evt_params, res_params)
 	|> Repo.transaction()
 	|> case do
 		{:ok, %{^key => value}} -> {:ok, value}
@@ -127,18 +129,18 @@ def create(evt_params, res_params \\ nil) do
 	end
 end
 
-@spec create!(Schema.params(), nil | Schema.params()) :: EconomicEvent.t()
-def create!(evt_params, res_params \\ nil) do
-	{:ok, value} = create(evt_params, res_params)
+@spec create!(ExecutionContext.t(), Schema.params(), nil | Schema.params()) :: EconomicEvent.t()
+def create!(ctx, evt_params, res_params \\ nil) do
+	{:ok, value} = create(ctx, evt_params, res_params)
 	value
 end
 
-@spec update(Schema.id(), Schema.params())
-	:: {:ok, EconomicEvent.t()} | {:error, String.t() | Changeset.t()}
-def update(id, params) do
+@spec update(ExecutionContext.t(), Schema.id(), Schema.params())
+	:: {:ok, EconomicEvent.t()} | {:error, atom() | String.t() | Changeset.t()}
+def update(%ExecutionContext{} = ctx, id, params) do
 	key = multi_key()
 	Multi.new()
-	|> multi_update(id, params)
+	|> multi_update(ctx, id, params)
 	|> Repo.transaction()
 	|> case do
 		{:ok, %{^key => value}} -> {:ok, value}
@@ -146,10 +148,10 @@ def update(id, params) do
 	end
 end
 
-@spec update!(Schema.id(), Schema.params()) :: EconomicEvent.t()
-def update!(id, params) do
+@spec update!(ExecutionContext.t(), Schema.id(), Schema.params()) :: EconomicEvent.t()
+def update!(ctx, id, params) do
 	# `__MODULE__` because it confilicts with `import Ecto.Query`
-	{:ok, value} = __MODULE__.update(id, params)
+	{:ok, value} = __MODULE__.update(ctx, id, params)
 	value
 end
 
@@ -181,12 +183,45 @@ def multi_one(m, key \\ multi_key(), id) do
 	Multi.run(m, key, fn repo, _ -> one(repo, id) end)
 end
 
-@spec multi_insert(Multi.t(), term(), Schema.params(), nil | Schema.params())
+@spec multi_insert(Multi.t(), ExecutionContext.t(), term(), Schema.params(), nil | Schema.params())
 	:: Multi.t()
-def multi_insert(m, key \\ multi_key(), evt_params, res_params) do
+def multi_insert(m, ctx, key \\ multi_key(), evt_params, res_params) do
+	cset = EconomicEvent.changeset(evt_params)
 	m
-	|> Multi.insert("#{key}.created", EconomicEvent.changeset(evt_params))
-	|> Multi.merge(&handle_insert(key, Map.fetch!(&1, "#{key}.created"), res_params))
+	|> Multi.run("#{key}.authz", fn repo, _ -> authorize_create(repo, ctx, cset) end)
+	|> Multi.insert("#{key}.created", cset)
+	|> Multi.merge(&handle_insert(ctx, key, Map.fetch!(&1, "#{key}.created"), res_params))
+	|> multi_log_claim(ctx, key)
+end
+
+# An invalid changeset is left to `Multi.insert` so callers keep getting
+# the changeset error; nothing is locked for it.
+defp authorize_create(_repo, _ctx, %Changeset{valid?: false}), do: {:ok, nil}
+defp authorize_create(repo, ctx, cset) do
+	facts = EventFacts.load(repo, ctx, cset.changes)
+	with :ok <- Authz.authorize(ctx, "event.create", facts), do: {:ok, facts}
+end
+
+defp multi_log_claim(m, ctx, key) do
+	Log.multi_insert(m, "#{key}.claim.log", ctx, fn changes ->
+		facts = Map.fetch!(changes, "#{key}.authz")
+		pid = ExecutionContext.actor_id(ctx)
+		if facts && pid && EventPolicy.claim?(pid, facts) do
+			evt = Map.fetch!(changes, key)
+			%{
+				action: "resource.claim",
+				target_type: "economic_resource",
+				target_id: facts.source_id,
+				subject_id: evt.receiver_id,
+				before: %{controller_id: Map.fetch!(facts.controls, facts.source_id).controller_id},
+				after: %{
+					controller_id: evt.receiver_id,
+					event_id: evt.id,
+					resource_id: evt.to_resource_inventoried_as_id,
+				},
+			}
+		end
+	end)
 end
 
 # Handle the part after the event is created.  These clauses deal with
@@ -194,8 +229,8 @@ end
 #
 # It either returns the given `evt` as it is under the name `key`,
 # or updates `evt` and returns it under the name `key`.
-@spec handle_insert(term(), EconomicEvent.t(), nil | Schema.params()) :: Multi.t()
-defp handle_insert(key, %{action_id: action_id} = evt, res_params)
+@spec handle_insert(ExecutionContext.t(), term(), EconomicEvent.t(), nil | Schema.params()) :: Multi.t()
+defp handle_insert(ctx, key, %{action_id: action_id} = evt, res_params)
 		when action_id in ["raise", "produce"] do
 	cond do
 		evt.resource_conforms_to_id != nil ->
@@ -214,7 +249,7 @@ defp handle_insert(key, %{action_id: action_id} = evt, res_params)
 				|> Map.put(:metadata, evt.resource_metadata)
 
 			Multi.new()
-			|> EconomicResource.Domain.multi_insert("#{key}.eco_res", res_params)
+			|> EconomicResource.Domain.multi_insert(ctx, "#{key}.eco_res", res_params, event_id: evt.id)
 			|> Multi.update(key, &Changeset.change(evt,
 				resource_inventoried_as_id: &1 |> Map.fetch!("#{key}.eco_res") |> Map.fetch!(:id)))
 		evt.resource_inventoried_as_id != nil ->
@@ -262,13 +297,14 @@ defp handle_insert(key, %{action_id: action_id} = evt, res_params)
 				])
 	end
 end
-defp handle_insert(key, %{action_id: action_id} = evt, _)
+defp handle_insert(_ctx, key, %{action_id: action_id} = evt, _)
 		when action_id in ["lower", "consume"] do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		fields = ~w[
 			primary_accountable_id custodian_id
 			accounting_quantity_has_unit_id
+			accounting_quantity_has_numerical_value onhand_quantity_has_numerical_value
 			previous_event_id
 		]a
 		res = from(
@@ -292,6 +328,10 @@ defp handle_insert(key, %{action_id: action_id} = evt, _)
 				{:error, "you can't #{action_id} a contained resource"}
 			res.container? ->
 				{:error, "you can't #{action_id} a container resource"}
+			exceeds?(evt, res, :accounting_quantity_has_numerical_value) ->
+				{:error, "you can't #{action_id} more than the resource's accounting-quantity"}
+			exceeds?(evt, res, :onhand_quantity_has_numerical_value) ->
+				{:error, "you can't #{action_id} more than the resource's onhand-quantity"}
 			true ->
 				# some fields of the resource is required for the following multis
 				{:ok, res}
@@ -307,11 +347,11 @@ defp handle_insert(key, %{action_id: action_id} = evt, _)
 			onhand_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
 		])
 end
-defp handle_insert(key, %{action_id: action_id} = evt, _)
+defp handle_insert(_ctx, key, %{action_id: action_id} = evt, _)
 		when action_id in ~w[work deliverService] do
 	Multi.put(Multi.new(), key, evt)
 end
-defp handle_insert(key, %{action_id: "use"} = evt, _) do
+defp handle_insert(_ctx, key, %{action_id: "use"} = evt, _) do
 	cond do
 		evt.resource_conforms_to_id != nil ->
 			Multi.put(Multi.new(), key, evt)
@@ -353,7 +393,7 @@ defp handle_insert(key, %{action_id: "use"} = evt, _) do
 				set: [previous_event_id: evt.id])
 	end
 end
-defp handle_insert(key, %{action_id: "cite"} = evt, _) do
+defp handle_insert(_ctx, key, %{action_id: "cite"} = evt, _) do
 	cond do
 		evt.resource_conforms_to_id != nil ->
 			Multi.put(Multi.new(), key, evt)
@@ -392,7 +432,7 @@ defp handle_insert(key, %{action_id: "cite"} = evt, _) do
 				set: [previous_event_id: evt.id])
 	end
 end
-defp handle_insert(key, %{action_id: "pickup"} = evt, _) do
+defp handle_insert(_ctx, key, %{action_id: "pickup"} = evt, _) do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		fields = ~w[
@@ -446,7 +486,7 @@ defp handle_insert(key, %{action_id: "pickup"} = evt, _) do
 		where(EconomicResource, id: ^evt.resource_inventoried_as_id),
 		set: [previous_event_id: evt.id])
 end
-defp handle_insert(key, %{action_id: "dropoff"} = evt, _) do
+defp handle_insert(_ctx, key, %{action_id: "dropoff"} = evt, _) do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		pair_evt =
@@ -512,7 +552,7 @@ defp handle_insert(key, %{action_id: "dropoff"} = evt, _) do
 		where(EconomicResource, id: ^evt.resource_inventoried_as_id),
 		set: [previous_event_id: evt.id])
 end
-defp handle_insert(key, %{action_id: "accept"} = evt, _) do
+defp handle_insert(_ctx, key, %{action_id: "accept"} = evt, _) do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		fields = ~w[
@@ -585,7 +625,7 @@ defp handle_insert(key, %{action_id: "accept"} = evt, _) do
 			onhand_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
 		])
 end
-defp handle_insert(key, %{action_id: "modify"} = evt, _) do
+defp handle_insert(_ctx, key, %{action_id: "modify"} = evt, _) do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		pair_evt =
@@ -654,7 +694,7 @@ defp handle_insert(key, %{action_id: "modify"} = evt, _) do
 		end
 	end)
 end
-defp handle_insert(key, %{action_id: "transferCustody"} = evt, res_params) do
+defp handle_insert(ctx, key, %{action_id: "transferCustody"} = evt, res_params) do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		%{resource_inventoried_as_id: res_id, to_resource_inventoried_as_id: to_res_id} = evt
@@ -704,6 +744,10 @@ defp handle_insert(key, %{action_id: "transferCustody"} = evt, res_params) do
 				{:error, "the transfer-custody events need to fully transfer the resource"}
 			res.container? && to_res ->
 				{:error, "you can't transfer-custody a container resource into another resource"}
+			exceeds?(evt, res, :onhand_quantity_has_numerical_value) ->
+				{:error, "you can't transfer-custody more than the resource's onhand-quantity"}
+			to_res && to_res.custodian_id != evt.receiver_id ->
+				{:error, "the receiver must have custody over to-resource-inventoried-as"}
 			to_res && to_res.contained? ->
 				{:error, "you can't transfer-custody into a contained resource"}
 			to_res && to_res.container? ->
@@ -724,7 +768,7 @@ defp handle_insert(key, %{action_id: "transferCustody"} = evt, res_params) do
 			|> Multi.update(key, Changeset.change(evt, previous_event_id: res.previous_event_id))
 			|> Multi.update_all("#{key}.set_and_dec",
 				where(EconomicResource, id: ^evt.resource_inventoried_as_id),
-				set: [previous_event_id: evt.id, custodian_id: evt.receiver_id],
+				set: source_set(evt, [:custodian_id]),
 				inc: [
 					onhand_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
 				])
@@ -755,7 +799,7 @@ defp handle_insert(key, %{action_id: "transferCustody"} = evt, res_params) do
 				|> Map.put_new(:metadata, evt.resource_metadata || res.metadata)
 
 			Multi.new()
-			|> EconomicResource.Domain.multi_insert("#{key}.to_eco_res", res_params)
+			|> EconomicResource.Domain.multi_insert(ctx, "#{key}.to_eco_res", res_params, controller: evt.receiver_id, event_id: evt.id)
 			|> Multi.update(key, &Changeset.change(evt,
 				to_resource_inventoried_as_id: &1 |> Map.fetch!("#{key}.to_eco_res") |> Map.fetch!(:id),
 				previous_event_id: res.previous_event_id))
@@ -772,6 +816,7 @@ defp handle_insert(key, %{action_id: "transferCustody"} = evt, res_params) do
 							contained_in_id: evt.to_resource_inventoried_as_id,
 							custodian_id: evt.receiver_id,
 						])
+					|> ResourceControl.Domain.multi_follow_container(ctx, "#{key}.contained.control", evt)
 				else
 					Multi.new()
 				end
@@ -779,7 +824,7 @@ defp handle_insert(key, %{action_id: "transferCustody"} = evt, res_params) do
 		end
 	end)
 end
-defp handle_insert(key, %{action_id: "transferAllRights"} = evt, res_params) do
+defp handle_insert(ctx, key, %{action_id: "transferAllRights"} = evt, res_params) do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		%{resource_inventoried_as_id: res_id, to_resource_inventoried_as_id: to_res_id} = evt
@@ -829,6 +874,10 @@ defp handle_insert(key, %{action_id: "transferAllRights"} = evt, res_params) do
 				{:error, "the transfer-all-rights events need to fully transfer the resource"}
 			res.container? && to_res ->
 				{:error, "you can't transfer-all-rights a container resource into another resource"}
+			exceeds?(evt, res, :accounting_quantity_has_numerical_value) ->
+				{:error, "you can't transfer-all-rights more than the resource's accounting-quantity"}
+			to_res && to_res.primary_accountable_id != evt.receiver_id ->
+				{:error, "the receiver must have accountability over to-resource-inventoried-as"}
 			to_res && to_res.contained? ->
 				{:error, "you can't transfer-all-rights into a contained resource"}
 			to_res && to_res.container? ->
@@ -849,7 +898,7 @@ defp handle_insert(key, %{action_id: "transferAllRights"} = evt, res_params) do
 			|> Multi.update(key, Changeset.change(evt, previous_event_id: res.previous_event_id))
 			|> Multi.update_all(:set_and_dec,
 				where(EconomicResource, id: ^evt.resource_inventoried_as_id),
-				set: [previous_event_id: evt.id, primary_accountable_id: evt.receiver_id],
+				set: source_set(evt, [:primary_accountable_id]),
 				inc: [
 					accounting_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
 				])
@@ -879,7 +928,7 @@ defp handle_insert(key, %{action_id: "transferAllRights"} = evt, res_params) do
 				|> Map.put_new(:metadata, evt.resource_metadata || res.metadata)
 
 			Multi.new()
-			|> EconomicResource.Domain.multi_insert("#{key}.to_eco_res", res_params)
+			|> EconomicResource.Domain.multi_insert(ctx, "#{key}.to_eco_res", res_params, controller: evt.receiver_id, event_id: evt.id)
 			|> Multi.update(key, &Changeset.change(evt,
 				to_resource_inventoried_as_id: &1 |> Map.fetch!("#{key}.to_eco_res") |> Map.fetch!(:id),
 				previous_event_id: res.previous_event_id))
@@ -895,6 +944,7 @@ defp handle_insert(key, %{action_id: "transferAllRights"} = evt, res_params) do
 						contained_in_id: evt.to_resource_inventoried_as_id,
 						primary_accountable_id: evt.receiver_id,
 					])
+					|> ResourceControl.Domain.multi_follow_container(ctx, "#{key}.contained.control", evt)
 				else
 					Multi.new()
 				end
@@ -902,7 +952,7 @@ defp handle_insert(key, %{action_id: "transferAllRights"} = evt, res_params) do
 		end
 	end)
 end
-defp handle_insert(key, %{action_id: "transfer"} = evt, res_params) do
+defp handle_insert(ctx, key, %{action_id: "transfer"} = evt, res_params) do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		%{resource_inventoried_as_id: res_id, to_resource_inventoried_as_id: to_res_id} = evt
@@ -959,6 +1009,14 @@ defp handle_insert(key, %{action_id: "transfer"} = evt, res_params) do
 				{:error, "the transfer events need to fully transfer the resource"}
 			res.container? && to_res ->
 				{:error, "you can't transfer a container resource into another resource"}
+			exceeds?(evt, res, :accounting_quantity_has_numerical_value) ->
+				{:error, "you can't transfer more than the resource's accounting-quantity"}
+			exceeds?(evt, res, :onhand_quantity_has_numerical_value) ->
+				{:error, "you can't transfer more than the resource's onhand-quantity"}
+			to_res && to_res.primary_accountable_id != evt.receiver_id ->
+				{:error, "the receiver must have accountability over to-resource-inventoried-as"}
+			to_res && to_res.custodian_id != evt.receiver_id ->
+				{:error, "the receiver must have custody over to-resource-inventoried-as"}
 			to_res && to_res.contained? ->
 				{:error, "you can't transfer into a contained resource"}
 			to_res && to_res.container? ->
@@ -979,11 +1037,7 @@ defp handle_insert(key, %{action_id: "transfer"} = evt, res_params) do
 			|> Multi.update(key, Changeset.change(evt, previous_event_id: res.previous_event_id))
 			|> Multi.update_all("#{key}.set_and_dec",
 				where(EconomicResource, id: ^evt.resource_inventoried_as_id),
-				set: [
-					previous_event_id: evt.id,
-					primary_accountable_id: evt.receiver_id,
-					custodian_id: evt.receiver_id,
-				],
+				set: source_set(evt, [:primary_accountable_id, :custodian_id]),
 				inc: [
 					accounting_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
 					onhand_quantity_has_numerical_value: Decimal.negate(evt.resource_quantity_has_numerical_value),
@@ -1016,7 +1070,7 @@ defp handle_insert(key, %{action_id: "transfer"} = evt, res_params) do
 				|> Map.put_new(:metadata, evt.resource_metadata || res.metadata)
 
 			Multi.new()
-			|> EconomicResource.Domain.multi_insert("#{key}.to_eco_res", res_params)
+			|> EconomicResource.Domain.multi_insert(ctx, "#{key}.to_eco_res", res_params, controller: evt.receiver_id, event_id: evt.id)
 			|> Multi.update(key, &Changeset.change(evt,
 				to_resource_inventoried_as_id: &1 |> Map.fetch!("#{key}.to_eco_res") |> Map.fetch!(:id),
 				previous_event_id: res.previous_event_id))
@@ -1034,6 +1088,7 @@ defp handle_insert(key, %{action_id: "transfer"} = evt, res_params) do
 						primary_accountable_id: evt.receiver_id,
 						custodian_id: evt.receiver_id,
 					])
+					|> ResourceControl.Domain.multi_follow_container(ctx, "#{key}.contained.control", evt)
 				else
 					Multi.new()
 				end
@@ -1041,7 +1096,7 @@ defp handle_insert(key, %{action_id: "transfer"} = evt, res_params) do
 		end
 	end)
 end
-defp handle_insert(key, %{action_id: "move"} = evt, res_params) do
+defp handle_insert(ctx, key, %{action_id: "move"} = evt, res_params) do
 	Multi.new()
 	|> Multi.run("#{key}.checks", fn repo, _ ->
 		%{resource_inventoried_as_id: res_id, to_resource_inventoried_as_id: to_res_id} = evt
@@ -1098,6 +1153,10 @@ defp handle_insert(key, %{action_id: "move"} = evt, res_params) do
 				{:error, "the move events need to fully move the resource"}
 			res.container? && to_res ->
 				{:error, "you can't move a container resource into another resource"}
+			exceeds?(evt, res, :accounting_quantity_has_numerical_value) ->
+				{:error, "you can't move more than the resource's accounting-quantity"}
+			exceeds?(evt, res, :onhand_quantity_has_numerical_value) ->
+				{:error, "you can't move more than the resource's onhand-quantity"}
 			to_res && evt.provider_id != to_res.primary_accountable_id ->
 				{:error, "you don't have accountability over to-resource-inventoried-as"}
 			to_res && evt.provider_id != to_res.custodian_id ->
@@ -1155,7 +1214,7 @@ defp handle_insert(key, %{action_id: "move"} = evt, res_params) do
 				|> Map.put_new(:metadata, evt.resource_metadata || res.metadata)
 
 			Multi.new()
-			|> EconomicResource.Domain.multi_insert("#{key}.to_eco_res", res_params)
+			|> EconomicResource.Domain.multi_insert(ctx, "#{key}.to_eco_res", res_params, controller: evt.receiver_id, event_id: evt.id)
 			|> Multi.update(key, &Changeset.change(evt,
 				to_resource_inventoried_as_id: &1 |> Map.fetch!("#{key}.to_eco_res") |> Map.fetch!(:id),
 				previous_event_id: res.previous_event_id))
@@ -1173,6 +1232,7 @@ defp handle_insert(key, %{action_id: "move"} = evt, res_params) do
 						primary_accountable_id: evt.receiver_id,
 						custodian_id: evt.receiver_id,
 					])
+					|> ResourceControl.Domain.multi_follow_container(ctx, "#{key}.contained.control", evt)
 				else
 					Multi.new()
 				end
@@ -1181,10 +1241,41 @@ defp handle_insert(key, %{action_id: "move"} = evt, res_params) do
 	end)
 end
 
-@spec multi_update(Multi.t(), term(), Schema.id(), Schema.params()) :: Multi.t()
-def multi_update(m, key \\ multi_key(), id, params) do
+# What a transfer-type event into `to_resource_inventoried_as` sets on its
+# source.  A destination other than the source only receives the units:
+# the source keeps its accountable and custodian (#87).  A destination
+# equal to the source changes hands in place: the whole resource goes to
+# the receiver and its quantities don't change.
+@spec source_set(EconomicEvent.t(), [atom()]) :: Keyword.t()
+defp source_set(%{resource_inventoried_as_id: id, to_resource_inventoried_as_id: id} = evt, fields),
+	do: [{:previous_event_id, evt.id} | Enum.map(fields, &{&1, evt.receiver_id})]
+defp source_set(evt, _fields), do: [previous_event_id: evt.id]
+
+# Whether the event takes more out of a resource than its `field` holds
+# (#86).  The resource's row is locked FOR UPDATE by `EventFacts.load/3`.
+@spec exceeds?(EconomicEvent.t(), map(), atom()) :: boolean()
+defp exceeds?(evt, res, field),
+	do: Decimal.gt?(evt.resource_quantity_has_numerical_value, Map.fetch!(res, field))
+
+@spec multi_update(Multi.t(), ExecutionContext.t(), term(), Schema.id(), Schema.params()) :: Multi.t()
+def multi_update(m, ctx, key \\ multi_key(), id, params) do
 	m
-	|> multi_one("#{key}.one", id)
+	|> Multi.run("#{key}.authz", fn repo, _ ->
+		facts = EventFacts.for_event(repo, ctx, id)
+		with :ok <- Authz.authorize(ctx, "event.update", facts), do: {:ok, facts}
+	end)
+	|> Multi.run("#{key}.one", fn _, changes ->
+		facts = Map.fetch!(changes, "#{key}.authz")
+		# `facts.event` can be `nil` here for real, not just in theory:
+		# `EventPolicy.decide/3` requires an `%{event: %{...}}` match for
+		# "event.update", so a missing event fails that clause, but
+		# `Authz.authorize/4` still reaches this branch for an unchecked
+		# anonymous caller (`allow_unchecked: true` short-circuits to `:ok`
+		# before the facts are even looked at) and for a verified Person
+		# under `AUTHZ_ENFORCE=false` (the deny is logged, not enforced).
+		# Both cases fall through to "not found" here, which is correct.
+		if facts.event, do: {:ok, facts.event}, else: {:error, "not found"}
+	end)
 	|> Multi.update(key,
 		&EconomicEvent.changeset(Map.fetch!(&1, "#{key}.one"), params))
 end

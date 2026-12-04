@@ -1,0 +1,291 @@
+{
+  "layer": "contract",
+  "doc": "The PDP request/response contract, §3 and §4. Consumed by the Elixir PDP (Zenflows). Each vector carries a `facts` block: the facts the PDP's fact-loader would have produced from the database (does the principal control the bound parent, at what epoch, with what obligations, was the subject proven, did the decision transport fail). The pure decision function maps (request, facts) -> expect, so it is testable without Postgres; a separate integration test wires the fact-loader to real rows. A runner with no PDP wired at all MUST report each as PENDING, never green.",
+  "vectors": [
+    {
+      "name": "contract.allow.controller_updates_own_dpp",
+      "layer": "contract",
+      "doc": "The verified principal controls the resource the DPP is bound to: dpp.spec.update is allowed.",
+      "input": {
+        "request_id": "01J0REQ00000000000000000001",
+        "principal": { "did": "did:dyne:ifacer:pkAlice", "pk": "pkAlice" },
+        "delegation": null,
+        "service": { "id": "dpp", "credential": "svc-dpp" },
+        "action": "dpp.spec.update",
+        "object": { "type": "dpp", "id": "01J0A000000000000000000001" },
+        "binding": { "parent_type": "resource", "parent_id": "01RESALICE", "epoch": 7 },
+        "operation_digest": "sha256:aa",
+        "issued_at": "2026-10-14T10:00:00Z"
+      },
+      "facts": { "principal_proven": true, "controls_parent": true, "epoch": 7, "obligations": {} },
+      "expect": {
+        "decision": "allow",
+        "reason_code": "ok",
+        "permission_epoch": 7,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.deny.non_controller_updates_foreign_dpp",
+      "layer": "contract",
+      "doc": "Bob is authenticated but does not control the bound resource: deny with a non-sensitive reason.",
+      "input": {
+        "request_id": "01J0REQ00000000000000000002",
+        "principal": { "did": "did:dyne:ifacer:pkBob", "pk": "pkBob" },
+        "delegation": null,
+        "service": { "id": "dpp", "credential": "svc-dpp" },
+        "action": "dpp.delete",
+        "object": { "type": "dpp", "id": "01J0A000000000000000000001" },
+        "binding": { "parent_type": "resource", "parent_id": "01RESALICE", "epoch": 7 },
+        "operation_digest": "sha256:bb",
+        "issued_at": "2026-10-14T10:00:00Z"
+      },
+      "facts": { "principal_proven": true, "controls_parent": false, "epoch": 7, "obligations": {} },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "not_controller",
+        "permission_epoch": 7,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.deny.parent_from_binding_not_payload",
+      "layer": "contract",
+      "doc": "The service loads the parent from the DPP's immutable binding (resource Alice). A caller who hoped to be evaluated against their own resource cannot: the binding, not a client field, picks the parent. Evaluated against Alice's resource, Bob is denied. The facts carry controls_parent=false because the parent the fact-loader used is the bound one, not anything from the payload.",
+      "input": {
+        "request_id": "01J0REQ00000000000000000003",
+        "principal": { "did": "did:dyne:ifacer:pkBob", "pk": "pkBob" },
+        "delegation": null,
+        "service": { "id": "dpp", "credential": "svc-dpp" },
+        "action": "dpp.spec.update",
+        "object": { "type": "dpp", "id": "01J0A000000000000000000001" },
+        "binding": { "parent_type": "resource", "parent_id": "01RESALICE", "epoch": 7 },
+        "operation_digest": "sha256:cc",
+        "issued_at": "2026-10-14T10:00:00Z"
+      },
+      "facts": { "principal_proven": true, "controls_parent": false, "epoch": 7, "obligations": {} },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "not_controller",
+        "permission_epoch": 7,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.deny.service_asserts_subject_without_proof",
+      "layer": "contract",
+      "doc": "A service sends principal=Alice with no user signature and no delegation assertion: the PDP must not take a service's word for who the user is. Deny. facts.principal_proven=false models the missing proof.",
+      "input": {
+        "request_id": "01J0REQ00000000000000000004",
+        "principal": { "did": "did:dyne:ifacer:pkAlice", "pk": "pkAlice" },
+        "delegation": null,
+        "service": { "id": "dpp", "credential": "svc-dpp" },
+        "action": "dpp.spec.update",
+        "object": { "type": "dpp", "id": "01J0A000000000000000000001" },
+        "binding": { "parent_type": "resource", "parent_id": "01RESALICE", "epoch": 7 },
+        "operation_digest": "sha256:dd",
+        "issued_at": "2026-10-14T10:00:00Z"
+      },
+      "facts": { "principal_proven": false, "controls_parent": true, "epoch": 7, "obligations": {} },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "unproven_subject",
+        "permission_epoch": 7,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.deny.fail_closed_on_pdp_error",
+      "layer": "contract",
+      "doc": "The fact-loader could not reach the database or produced an unusable result: the decision must be deny, never a fallback to allow. facts.error carries the transport failure.",
+      "input": {
+        "request_id": "01J0REQ00000000000000000005",
+        "principal": { "did": "did:dyne:ifacer:pkAlice", "pk": "pkAlice" },
+        "delegation": null,
+        "service": { "id": "dpp", "credential": "svc-dpp" },
+        "action": "dpp.spec.update",
+        "object": { "type": "dpp", "id": "01J0A000000000000000000001" },
+        "binding": { "parent_type": "resource", "parent_id": "01RESALICE", "epoch": 7 },
+        "operation_digest": "sha256:ee",
+        "issued_at": "2026-10-14T10:00:00Z"
+      },
+      "facts": { "error": "timeout" },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "pdp_unavailable",
+        "permission_epoch": null,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.allow.with_field_obligation",
+      "layer": "contract",
+      "doc": "A repair role may update only some DPP sections: the PDP allows but returns obligations the PEP must enforce, narrowing the write.",
+      "input": {
+        "request_id": "01J0REQ00000000000000000006",
+        "principal": { "did": "did:dyne:ifacer:pkCarol", "pk": "pkCarol" },
+        "delegation": null,
+        "service": { "id": "dpp", "credential": "svc-dpp" },
+        "action": "dpp.spec.update",
+        "object": { "type": "dpp", "id": "01J0A000000000000000000001" },
+        "binding": { "parent_type": "resource", "parent_id": "01RESALICE", "epoch": 7 },
+        "operation_digest": "sha256:ff",
+        "issued_at": "2026-10-14T10:00:00Z"
+      },
+      "facts": { "principal_proven": true, "controls_parent": true, "epoch": 7, "obligations": { "allowed_sections": ["repair", "maintenance"] } },
+      "expect": {
+        "decision": "allow",
+        "reason_code": "ok",
+        "permission_epoch": 7,
+        "obligations": { "allowed_sections": ["repair", "maintenance"] }
+      }
+    },
+    {
+      "name": "contract.deny.unknown_action_fails_closed",
+      "layer": "contract",
+      "doc": "An action the PDP does not have a rule for must be denied, not allowed by default. Even with full control facts, an unregistered action is refused.",
+      "input": {
+        "request_id": "01J0REQ00000000000000000007",
+        "principal": { "did": "did:dyne:ifacer:pkAlice", "pk": "pkAlice" },
+        "delegation": null,
+        "service": { "id": "dpp", "credential": "svc-dpp" },
+        "action": "dpp.unknown.capability",
+        "object": { "type": "dpp", "id": "01J0A000000000000000000001" },
+        "binding": { "parent_type": "resource", "parent_id": "01RESALICE", "epoch": 7 },
+        "operation_digest": "sha256:0a",
+        "issued_at": "2026-10-14T10:00:00Z"
+      },
+      "facts": { "principal_proven": true, "controls_parent": true, "epoch": 7, "obligations": {} },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "unknown_action",
+        "permission_epoch": 7,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.allow.wallet_accept_pays_contributor_and_owner",
+      "layer": "contract",
+      "doc": "A proven subject issues points for a verified, unpaid accept event: the owner is credited idea and the contributor strengths, amounts from the server schedule, not the body.",
+      "input": {
+        "request_id": "01J0REQ0000000000000000W001",
+        "principal": { "pk": "pkOwner" },
+        "action": "wallet.points.issue"
+      },
+      "facts": { "principal_proven": true, "event": { "type": "accept", "paid": false }, "owner": "01OWNER", "contributor": "01CONTRIB" },
+      "expect": {
+        "decision": "allow",
+        "reason_code": "ok",
+        "permission_epoch": null,
+        "obligations": {},
+        "payouts": [
+          { "recipient": "01OWNER", "token": "idea", "amount": 10000 },
+          { "recipient": "01CONTRIB", "token": "strengths", "amount": 10000 }
+        ]
+      }
+    },
+    {
+      "name": "contract.deny.wallet_already_paid",
+      "layer": "contract",
+      "doc": "The event already paid out: deny, mint nothing (idempotency).",
+      "input": {
+        "request_id": "01J0REQ0000000000000000W002",
+        "principal": { "pk": "pkOwner" },
+        "action": "wallet.points.issue"
+      },
+      "facts": { "principal_proven": true, "event": { "type": "accept", "paid": true }, "owner": "01OWNER", "contributor": "01CONTRIB" },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "already_paid",
+        "permission_epoch": null,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.deny.wallet_event_not_found",
+      "layer": "contract",
+      "doc": "No verified event backs the issuance: deny, fail closed.",
+      "input": {
+        "request_id": "01J0REQ0000000000000000W003",
+        "principal": { "pk": "pkOwner" },
+        "action": "wallet.points.issue"
+      },
+      "facts": { "principal_proven": true, "event": null },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "event_not_found",
+        "permission_epoch": null,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.deny.wallet_unproven_subject",
+      "layer": "contract",
+      "doc": "The signature did not verify: deny before any issuance.",
+      "input": {
+        "request_id": "01J0REQ0000000000000000W004",
+        "principal": { "pk": "pkOwner" },
+        "action": "wallet.points.issue"
+      },
+      "facts": { "principal_proven": false, "event": { "type": "accept", "paid": false }, "owner": "01OWNER", "contributor": "01CONTRIB" },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "unproven_subject",
+        "permission_epoch": null,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.allow.feedback_proven_identity_carries_subject",
+      "layer": "contract",
+      "doc": "A proven key that resolves to a Person: a feedback write is allowed and the response carries the proven subject (Person.id). No resource control is consulted.",
+      "input": {
+        "request_id": "01J0REQ0000000000000000F001",
+        "principal": { "pk": "pkAlice" },
+        "action": "feedback.review.create"
+      },
+      "facts": { "principal_proven": true, "subject": "01PERSONALICE" },
+      "expect": {
+        "decision": "allow",
+        "reason_code": "ok",
+        "permission_epoch": null,
+        "obligations": {},
+        "subject": "01PERSONALICE"
+      }
+    },
+    {
+      "name": "contract.deny.feedback_unproven_subject",
+      "layer": "contract",
+      "doc": "The signature did not verify: a feedback write is denied before any resolution, with the shared unproven_subject reason.",
+      "input": {
+        "request_id": "01J0REQ0000000000000000F002",
+        "principal": { "pk": "pkAlice" },
+        "action": "feedback.comment.create"
+      },
+      "facts": { "principal_proven": false, "subject": null },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "unproven_subject",
+        "permission_epoch": null,
+        "obligations": {}
+      }
+    },
+    {
+      "name": "contract.deny.feedback_key_not_resolved",
+      "layer": "contract",
+      "doc": "The signature verified but the key resolves to no registered Person: deny, never a grant without a subject.",
+      "input": {
+        "request_id": "01J0REQ0000000000000000F003",
+        "principal": { "pk": "pkGhost" },
+        "action": "feedback.review.delete"
+      },
+      "facts": { "principal_proven": true, "subject": null },
+      "expect": {
+        "decision": "deny",
+        "reason_code": "principal_not_resolved",
+        "permission_epoch": null,
+        "obligations": {}
+      }
+    }
+  ]
+}

@@ -21,6 +21,7 @@ defmodule Zenflows.VF.EconomicEvent.Resolv do
 
 use Absinthe.Schema.Notation
 
+alias Zenflows.Authz.ExecutionContext
 alias Zenflows.GQL.Connection
 alias Zenflows.VF.EconomicEvent.Domain
 
@@ -35,15 +36,16 @@ def economic_events(params, _) do
 	end
 end
 
-def create_economic_event(%{event: evt_params} = params, _) do
+def create_economic_event(%{event: evt_params} = params, res) do
 	res_params = params[:new_inventoried_resource]
-	with {:ok, evt} <- Domain.create(evt_params, res_params) do
+	ctx = ExecutionContext.from_resolution(res)
+	with {:ok, evt} <- Domain.create(ctx, evt_params, res_params) do
 		{:ok, %{economic_event: evt}}
 	end
 end
 
-def update_economic_event(%{economic_event: %{id: id} = params}, _) do
-	with {:ok, eco_evt} <- Domain.update(id, params) do
+def update_economic_event(%{event: %{id: id} = params}, res) do
+	with {:ok, eco_evt} <- Domain.update(ExecutionContext.from_resolution(res), id, params) do
 		{:ok, %{economic_event: eco_evt}}
 	end
 end

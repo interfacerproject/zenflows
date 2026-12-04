@@ -131,6 +131,23 @@ object :proposal_response do
 	field :proposal, non_null(:proposal)
 end
 
+object :propose_contribution_response do
+	field :proposal, non_null(:proposal)
+	field :process, non_null(:process)
+	field :cite_intent, non_null(:intent)
+	field :accept_intent, non_null(:intent)
+	field :modify_intent, non_null(:intent)
+	@desc "False when an existing pending proposal was returned."
+	field :created, non_null(:boolean)
+end
+
+object :accept_contribution_response do
+	field :proposal, non_null(:proposal)
+	field :cite_event, non_null(:economic_event)
+	field :accept_event, non_null(:economic_event)
+	field :modify_event, non_null(:economic_event)
+end
+
 object :proposal_edge do
 	field :cursor, non_null(:id)
 	field :node, non_null(:proposal)
@@ -195,17 +212,50 @@ object :query_proposal do
 end
 
 object :mutation_proposal do
+	@desc """
+	Create a contribution proposal in one transaction: the signer's process,
+	cite/accept/modify intents and the proposal with its links. The owner is
+	the origin's controller (Person or Organization); the signer must control
+	the fork. A pending proposal by the same signer for the same fork and
+	origin is returned (created: false) instead of a second one.
+	"""
+	field :propose_contribution, non_null(:propose_contribution_response) do
+		meta authz: "proposal.create"
+		arg :resource_forked_id, non_null(:id)
+		arg :resource_origin_id, non_null(:id)
+		arg :name, :string
+		arg :note, :string
+		resolve &Resolv.propose_contribution/2
+	end
+
+	@desc """
+	Accept a contribution proposal (as `proposeContribution` shapes it) in
+	one transaction: the owner's cite/accept/modify events in the proposer's
+	process, the three satisfactions, and the fork appended to the origin's
+	current `relations`. Accepting an accepted proposal returns its events
+	and writes nothing; a rejected or half-accepted one is a CONFLICT.
+	Enforces `event.create` and `satisfaction.create` for every write.
+	"""
+	field :accept_contribution, non_null(:accept_contribution_response) do
+		meta authz: "event.create"
+		arg :proposal_id, non_null(:id)
+		resolve &Resolv.accept_contribution/2
+	end
+
 	field :create_proposal, non_null(:proposal_response) do
+		meta authz: "proposal.create"
 		arg :proposal, non_null(:proposal_create_params)
 		resolve &Resolv.create_proposal/2
 	end
 
 	field :update_proposal, non_null(:proposal_response) do
+		meta authz: "proposal.update"
 		arg :proposal, non_null(:proposal_update_params)
 		resolve &Resolv.update_proposal/2
 	end
 
 	field :delete_proposal, non_null(:boolean) do
+		meta authz: "proposal.delete"
 		arg :id, non_null(:id)
 		resolve &Resolv.delete_proposal/2
 	end

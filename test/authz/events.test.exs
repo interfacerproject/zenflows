@@ -144,6 +144,39 @@ test "invalid params still return the changeset error", c do
 	assert {:error, %Ecto.Changeset{}} = EconomicEvent.Domain.create(Factory.ctx(c.bob), %{action_id: "raise"})
 end
 
+describe "contained resources follow their container (#984)" do
+	for action <- ~w[transfer transferCustody transferAllRights] do
+		@action action
+		test "#{action}: the receiver controls what the box holds, logged, and can hand it on", c do
+			box = res_of!(c, c.alice)
+			item = res_of!(c, c.alice)
+			Repo.update_all(from(r in EconomicResource, where: r.id == ^item.id), set: [contained_in_id: box.id])
+
+			{:ok, evt} = event(c, c.alice, %{action_id: @action, provider_id: c.alice.id,
+				receiver_id: c.bob.id, resource_inventoried_as_id: box.id}, %{name: "box"})
+			bob_id = c.bob.id
+			assert %ResourceControl{controller_id: ^bob_id, source: :transfer, epoch: 1} = control(item.id)
+			assert EconomicResource.Domain.one!(item.id).contained_in_id == evt.to_resource_inventoried_as_id
+			evt_id = evt.id
+			alice_id = c.alice.id
+			assert [%PermissionLog{subject_id: ^bob_id,
+					before: %{"controller_id" => ^alice_id}, after: %{"controller_id" => ^bob_id}}] =
+				Repo.all(from l in PermissionLog, where: l.target_id == ^item.id
+					and l.action == "resource_control.set")
+				|> Enum.filter(&(&1.after["event_id"] == evt_id))
+
+			# Before #984 Alice still controlled the item, so Bob was refused here.
+			assert {:ok, _} = event(c, c.bob, %{action_id: @action, provider_id: c.bob.id,
+				receiver_id: c.carol.id, resource_inventoried_as_id: evt.to_resource_inventoried_as_id},
+				%{name: "box again"})
+			assert control(item.id).controller_id == c.carol.id
+			# Alice can no longer edit what she gave away.
+			assert {:error, :forbidden} =
+				EconomicResource.Domain.update(Factory.ctx(c.alice), item.id, %{name: "mine"})
+		end
+	end
+end
+
 describe "claims" do
 	setup c do
 		losh = Factory.insert!(:person)

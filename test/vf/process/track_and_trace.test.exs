@@ -208,13 +208,17 @@ test "previous/2 works" do
 	assert res.previous_event_id == evt10.id
 	assert evt10.previous_event_id == evt9.id
 
+	# The last four events each take a quarter: none may take more than
+	# the resource still holds (#86).
+	quarter = Decimal.div(amount, 4)
+
 	evt11 = EconomicEvent.Domain.create!(Factory.ctx(), %{
 		action_id: "transferCustody",
 		provider_id: agent.id,
 		receiver_id: agent.id,
 		resource_inventoried_as_id: res.id,
 		resource_quantity: %{
-			has_numerical_value: amount,
+			has_numerical_value: quarter,
 			has_unit_id: unit.id,
 		},
 		has_point_in_time: Factory.now(),
@@ -229,7 +233,7 @@ test "previous/2 works" do
 		receiver_id: agent.id,
 		resource_inventoried_as_id: res.id,
 		resource_quantity: %{
-			has_numerical_value: amount,
+			has_numerical_value: quarter,
 			has_unit_id: unit.id,
 		},
 		has_point_in_time: Factory.now(),
@@ -244,7 +248,7 @@ test "previous/2 works" do
 		receiver_id: agent.id,
 		resource_inventoried_as_id: res.id,
 		resource_quantity: %{
-			has_numerical_value: amount,
+			has_numerical_value: quarter,
 			has_unit_id: unit.id,
 		},
 		has_point_in_time: Factory.now(),
@@ -259,7 +263,7 @@ test "previous/2 works" do
 		receiver_id: agent.id,
 		resource_inventoried_as_id: res.id,
 		resource_quantity: %{
-			has_numerical_value: amount,
+			has_numerical_value: quarter,
 			has_unit_id: unit.id,
 		},
 		has_point_in_time: Factory.now(),

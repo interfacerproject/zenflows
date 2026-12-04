@@ -51,6 +51,9 @@ defp handle({:bad_user_input, message}) when is_binary(message),
 defp handle(:proposal_not_pending),
 	do: [%{message: "proposal is not pending", extensions: %{code: "CONFLICT"}}]
 
+defp handle(:origin_not_on_hand),
+	do: [%{message: "the resource has no units on hand to take the contribution", extensions: %{code: "CONFLICT"}}]
+
 defp handle(:not_contribution_proposal),
 	do: [%{message: "not a contribution proposal", extensions: %{code: "BAD_USER_INPUT"}}]
 

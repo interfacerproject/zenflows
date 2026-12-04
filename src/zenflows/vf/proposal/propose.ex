@@ -124,10 +124,17 @@ end
 
 defp write(ctx, params, %{proposer: proposer, owner: owner, resources: %{fork: fork, origin: origin}}) do
 	now = DateTime.utc_now()
-	qty = fn res -> %{
-		has_numerical_value: res.onhand_quantity_has_numerical_value,
-		has_unit_id: res.onhand_quantity_has_unit_id,
-	} end
+	# The intents name each resource in its own unit.  The quantity is only
+	# indicative (#975): acceptance takes the origin as it is then, and a
+	# resource with nothing on hand (sold out) is named with a nominal 1,
+	# since an intent's quantity must be positive.
+	qty = fn res ->
+		onhand = res.onhand_quantity_has_numerical_value
+		%{
+			has_numerical_value: if(Decimal.gt?(onhand, 0), do: onhand, else: Decimal.new(1)),
+			has_unit_id: res.onhand_quantity_has_unit_id,
+		}
+	end
 
 	Multi.new()
 	|> Multi.run(:process, fn _, _ ->

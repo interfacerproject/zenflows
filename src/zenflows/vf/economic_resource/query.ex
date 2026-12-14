@@ -80,6 +80,8 @@ end
 @spec all_f(Queryable.t(), {atom(), term()}) :: Queryable.t()
 defp all_f(q, {:id, v}),
 	do: where(q, [x], x.id in ^v)
+defp all_f(q, {:not_id, v}),
+	do: where(q, [x], x.id not in ^v)
 defp all_f(q, {:classified_as, v}),
 	do: where(q, [x], fragment("? @> ?", x.classified_as, ^v))
 defp all_f(q, {:primary_accountable, v}),
@@ -194,6 +196,7 @@ defp all_validate(params) do
 	{%{}, %{
 		id: {:array, ID},
 		or_id: {:array, ID},
+		not_id: {:array, ID},
 		classified_as: {:array, :string},
 		or_classified_as: {:array, :string},
 		primary_accountable: {:array, ID},
@@ -217,7 +220,7 @@ defp all_validate(params) do
 		near_distance_km: :decimal,
 	}}
 	|> Changeset.cast(params, ~w[
-		id or_id
+		id or_id not_id
 		classified_as or_classified_as
 		primary_accountable or_primary_accountable not_primary_accountable
 		custodian or_custodian not_custodian
@@ -229,6 +232,7 @@ defp all_validate(params) do
 	]a)
 	|> Validate.class(:id)
 	|> Validate.class(:or_id)
+	|> Validate.class(:not_id)
 	|> Validate.exist_nand([:id, :or_id])
 	|> Validate.class(:classified_as)
 	|> Validate.class(:or_classified_as)

@@ -132,6 +132,36 @@ describe "Query" do
 		assert data["pageInfo"]["totalCount"] == 5
 		assert data["pageInfo"]["distinctPrimaryAccountableCount"] == 1
 	end
+
+	test "economicResources(filter: {notId}) leaves the listed resources out, totalCount included" do
+		alias Ecto.Changeset
+		alias Zenflows.DB.Repo
+
+		%{id: agent_id} = Factory.insert!(:agent)
+
+		[excluded | kept] =
+			Enum.map(1..3, fn _ ->
+				Factory.insert!(:economic_resource)
+				|> Changeset.change(primary_accountable_id: agent_id)
+				|> Repo.update!()
+			end)
+
+		assert %{data: %{"economicResources" => data}} =
+			run!("""
+				query ($filter: EconomicResourceFilterParams! $first: Int!) {
+					economicResources(filter: $filter first: $first) {
+						pageInfo { totalCount }
+						edges { node { id } }
+					}
+				}
+			""", vars: %{
+				"filter" => %{"primaryAccountable" => [agent_id], "notId" => [excluded.id]},
+				"first" => 10,
+			})
+
+		assert data["pageInfo"]["totalCount"] == 2
+		assert Enum.sort(Enum.map(data["edges"], & &1["node"]["id"])) == Enum.sort(Enum.map(kept, & &1.id))
+	end
 end
 
 describe "Mutation" do

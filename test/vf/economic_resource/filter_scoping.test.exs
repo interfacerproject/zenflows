@@ -28,7 +28,7 @@ defp insert_resource!(opts) do
 	spec_id = opts[:conforms_to_id] || Factory.insert!(:resource_specification).id
 	agent = Factory.insert!(:agent)
 	%{resource_inventoried_as_id: res_id} =
-		Zenflows.VF.EconomicEvent.Domain.create!(%{
+		Zenflows.VF.EconomicEvent.Domain.create!(Factory.ctx(), %{
 			action_id: "raise",
 			provider_id: agent.id,
 			receiver_id: agent.id,
@@ -109,6 +109,50 @@ describe "or_name / or_note are ANDed with the other filters (not a top-level OR
 		assert MapSet.member?(ids, kept.id)
 		refute MapSet.member?(ids, excluded_custodian.id),
 			"not_custodian must still exclude, even with or_name present"
+	end
+end
+
+describe "not_id excludes the listed resources" do
+	test "listed ids are dropped, the rest of the filter still applies" do
+		spec = Factory.insert!(:resource_specification).id
+		other_spec = Factory.insert!(:resource_specification).id
+
+		excluded   = insert_resource!(conforms_to_id: spec)
+		kept       = insert_resource!(conforms_to_id: spec)
+		wrong_spec = insert_resource!(conforms_to_id: other_spec)
+
+		ids = result_ids(%{conforms_to: [spec], not_id: [excluded.id]})
+
+		assert MapSet.member?(ids, kept.id)
+		refute MapSet.member?(ids, excluded.id), "not_id must exclude the listed resource"
+		refute MapSet.member?(ids, wrong_spec.id), "not_id must not widen the other filters"
+	end
+
+	test "not_id is ANDed with the or_* group" do
+		spec = Factory.insert!(:resource_specification).id
+
+		excluded = insert_resource!(conforms_to_id: spec, name: "solar excluded")
+		kept     = insert_resource!(conforms_to_id: spec, name: "solar kept")
+
+		ids = result_ids(%{conforms_to: [spec], not_id: [excluded.id], or_name: "solar", or_note: "solar"})
+
+		assert MapSet.member?(ids, kept.id)
+		refute MapSet.member?(ids, excluded.id)
+	end
+
+	test "not_id is counted the same way as it is listed" do
+		spec = Factory.insert!(:resource_specification).id
+
+		excluded = insert_resource!(conforms_to_id: spec)
+		_kept    = insert_resource!(conforms_to_id: spec)
+
+		assert {:ok, 1} = Zenflows.VF.EconomicResource.Query.count(%{conforms_to: [spec], not_id: [excluded.id]})
+	end
+
+	test "not_id rejects an empty list and more than 128 ids, like the other id lists" do
+		assert {:error, %Ecto.Changeset{}} = Domain.all(Page.new(%{filter: %{not_id: []}}))
+		too_many = Enum.map(1..129, fn _ -> Zenflows.DB.ID.gen() end)
+		assert {:error, %Ecto.Changeset{}} = Domain.all(Page.new(%{filter: %{not_id: too_many}}))
 	end
 end
 end

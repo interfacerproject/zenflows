@@ -21,6 +21,7 @@ defmodule ZenflowsTest.Help.Factory do
 Defines shortcuts for DB testing.
 """
 
+alias Zenflows.Authz.{ExecutionContext, Roles}
 alias Zenflows.DB.Repo
 alias Zenflows.VF
 
@@ -374,6 +375,13 @@ def build(:process) do
 	}
 end
 
+def build(:process_group) do
+	%VF.ProcessGroup{
+		name: str("some name"),
+		note: str("some note"),
+	}
+end
+
 def build(:product_batch) do
 	%VF.ProductBatch{
 		batch_number: str("some batch number"),
@@ -556,7 +564,7 @@ end
 
 def insert_economic_event!() do
 	agent = insert!(:agent)
-	Zenflows.VF.EconomicEvent.Domain.create!(%{
+	Zenflows.VF.EconomicEvent.Domain.create!(ctx(), %{
 		action_id: "raise",
 		provider_id: agent.id,
 		receiver_id: agent.id,
@@ -573,5 +581,36 @@ end
 def insert_economic_resource!() do
 	%{resource_inventoried_as_id: id} = insert_economic_event!()
 	Zenflows.VF.EconomicResource.Domain.one!(id)
+end
+
+@doc "Inserts a Process controlled by `per`."
+@spec insert_process!(VF.Person.t()) :: VF.Process.t()
+def insert_process!(per) do
+	Zenflows.VF.Process.Domain.create!(ctx(per), %{name: str("process")})
+end
+
+@doc "Inserts a Proposal controlled by `per`."
+@spec insert_proposal!(VF.Person.t()) :: VF.Proposal.t()
+def insert_proposal!(per) do
+	Zenflows.VF.Proposal.Domain.create!(ctx(per), %{name: str("proposal")})
+end
+
+@doc "Anonymous context; allowed everything in tests (allow_unchecked)."
+@spec ctx() :: ExecutionContext.t()
+def ctx(), do: ExecutionContext.from_resolution(%{context: %{}})
+
+@doc "Context acting as `per`; fully enforced."
+@spec ctx(VF.Person.t()) :: ExecutionContext.t()
+def ctx(%VF.Person{} = per), do: ExecutionContext.from_resolution(%{context: %{req_user: per}})
+
+@doc "Make `per` an active org.admin of `org` without logging (fixtures only)."
+@spec insert_admin!(VF.Person.t(), VF.Organization.t()) :: VF.AgentRelationship.t()
+def insert_admin!(per, org) do
+	Zenflows.DB.Repo.insert!(%VF.AgentRelationship{
+		subject_id: per.id,
+		object_id: org.id,
+		in_scope_of_id: org.id,
+		relationship_id: Roles.id!(Zenflows.DB.Repo, "org.admin"),
+	})
 end
 end

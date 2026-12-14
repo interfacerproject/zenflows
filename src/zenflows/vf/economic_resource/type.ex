@@ -179,6 +179,9 @@ object :economic_resource do
 	@desc @metadata
 	field :metadata, :json_object
 
+	@desc "Content fingerprint for optional metadata compare-and-set; not a control epoch."
+	field :metadata_hash, non_null(:string), resolve: &Resolv.metadata_hash/3
+
 	@desc "Used to implement the trace algorithm."
 	field :previous, list_of(non_null(:economic_event)),
 		resolve: &Resolv.previous/3
@@ -282,6 +285,8 @@ end
 input_object :economic_resource_filter_params do
 	field :id, list_of(non_null(:id))
 	field :or_id, list_of(non_null(:id))
+	@desc "Excludes these resources (e.g. the ones a client already lists elsewhere)."
+	field :not_id, list_of(non_null(:id))
 	field :classified_as, list_of(non_null(:uri))
 	field :or_classified_as, list_of(non_null(:uri))
 	field :conforms_to, list_of(non_null(:id))
@@ -340,12 +345,28 @@ object :query_economic_resource do
 end
 
 object :mutation_economic_resource do
+	@desc """
+	Atomically replace the supplied top-level metadata fields, preserving other
+	keys. Null is a stored value, not deletion; nested objects and arrays replace
+	whole fields. Optional expectedMetadataHash detects differing current content.
+	Without it, overlapping fields are last-committer-wins. No physical events.
+	"""
+	field :patch_economic_resource_metadata, non_null(:economic_resource_response) do
+		meta authz: "resource.update"
+		arg :resource_id, non_null(:id)
+		arg :fields, non_null(:json_object)
+		arg :expected_metadata_hash, :string
+		resolve &Resolv.patch_economic_resource_metadata/2
+	end
+
 	field :update_economic_resource, non_null(:economic_resource_response) do
+		meta authz: "resource.update"
 		arg :resource, non_null(:economic_resource_update_params)
 		resolve &Resolv.update_economic_resource/2
 	end
 
 	field :delete_economic_resource, non_null(:boolean) do
+		meta authz: "resource.delete"
 		arg :id, non_null(:id)
 		resolve &Resolv.delete_economic_resource/2
 	end
